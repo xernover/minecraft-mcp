@@ -1,0 +1,186 @@
+/** A minimal fake 26.1.2 game: one flat chunk, creative mode, and a command list. */
+import { createRequire } from 'node:module';
+import type { AddressInfo } from 'node:net';
+import mc from 'minecraft-protocol';
+import { Vec3 } from 'vec3';
+import { BlockCatalog } from '../../src/build/blocks.js';
+import { boxOf, cellsOf, volumeOf } from '../../src/build/geometry.js';
+
+const require = createRequire(import.meta.url);
+export const VERSION = '26.1.2';
+
+type MockClient = { write(name: string, data: unknown): void; end(reason: string): void; username: string };
+
+export interface MockGame {
+  port: number;
+  joins: string[];
+  /** Commands players sent, without the slash. */
+  commands: string[];
+  /** Changes a block the way another player would. */
+  change(x: number, y: number, z: number, block: string): void;
+  blockAt(x: number, y: number, z: number): string;
+  /** Sends a message from the server to everyone. */
+  say(text: string): void;
+  kickAll(reason: string): void;
+  dropAll(): void;
+  close(): Promise<void>;
+}
+
+export async function startMockGame(opts: { cheats?: boolean; port?: number; version?: string; fabricRegistry?: Buffer; fillLimit?: number; feedback?: boolean; seed?: number; refuseDigging?: boolean } = {}): Promise<MockGame> {
+  const version = opts.version ?? VERSION;
+  const registry = require('prismarine-registry')(version);
+  const Chunk = require('prismarine-chunk')(registry);
+  const chunk = new Chunk({ minY: -64, worldHeight: 384 });
+  for (let x = 0; x < 16; x++) {
+    for (let z = 0; z < 16; z++) {
+      chunk.setBlockStateId(new Vec3(x, 63, z), registry.blocksByName.grass_block.defaultState);
+      chunk.setBlockStateId(new Vec3(x, 62, z), registry.blocksByName.dirt.defaultState);
+    }
+  }
+  chunk.setBlockStateId(new Vec3(10, 64, 8), registry.blocksByName.gold_block.defaultState);
+
+  const server = mc.createServer({ 'online-mode': false, version, port: opts.port ?? 0, host: '127.0.0.1',
+    // The library would announce "26.1"; the real game announces its exact version.
+    beforePing: (response: { version: { name: string } }) => {
+      response.version.name = version;
+      return response;
+    },
+  } as never);
+  if (opts.fabricRegistry) requireFabric(server, opts.fabricRegistry);
+  const clients = new Set<MockClient>();
+  const joins: string[] = [];
+  const commands: string[] = [];
+
+  const blocks = new BlockCatalog({ registry });
+  const setBlock = (x: number, y: number, z: number, state: number) => {
+    chunk.setBlockStateId(new Vec3(x, y, z), state);
+    for (const c of clients) c.write('block_change', { location: { x, y, z }, type: state });
+  };
+  const reply = (client: MockClient, translate: string, args: (string | number)[] = []) => {
+    if (opts.feedback === false && /success|failed/.test(translate)) return;
+    const str = (value: string) => ({ type: 'string', value });
+    const content = { translate: str(translate), with: { type: 'list', value: { type: 'string', value: args.map(String) } } };
+    client.write('system_chat', { content: { type: 'compound', value: content }, isActionBar: false });
+  };
+  /** Just enough of /fill and /setblock to test against. */
+  const runCommand = (client: MockClient, text: string) => {
+    const [name, ...args] = text.split(' ');
+    const corners = name === 'fill' ? 6 : name === 'setblock' ? 3 : 0;
+    if (corners === 0) return;
+    if (opts.cheats === false) return reply(client, 'command.unknown.command');
+    const c = args.slice(0, corners).map(Number) as [number, number, number, number, number, number];
+    const from = { x: c[0], y: c[1], z: c[2] };
+    const box = boxOf(from, corners === 6 ? { x: c[3], y: c[4], z: c[5] } : from);
+    const limit = opts.fillLimit ?? 32768;
+    if (volumeOf(box) > limit) return reply(client, 'commands.fill.toobig', [limit, volumeOf(box)]);
+    const { stateId } = blocks.parse(args.slice(corners).join(' '));
+    let changed = 0;
+    for (const p of cellsOf(box)) {
+      if (chunk.getBlockStateId(new Vec3(p.x, p.y, p.z)) === stateId) continue;
+      setBlock(p.x, p.y, p.z, stateId);
+      changed++;
+    }
+    reply(client, `commands.${name}.${changed > 0 ? 'success' : 'failed'}`, [changed]);
+  };
+
+  server.on('playerJoin' as never, ((client: MockClient & { on(e: string, f: () => void): void }) => {
+    joins.push(client.username);
+    clients.add(client);
+    client.on('end', () => clients.delete(client));
+    (client.on as (e: string, f: (p: { command: string }) => void) => void)('chat_command', (p) => {
+      commands.push(p.command);
+      runCommand(client, p.command);
+    });
+    (client.on as (e: string, f: (p: { status: number; location: { x: number; y: number; z: number } }) => void) => void)('block_dig', ({ status, location: l }) => {
+      // Like the real game, this takes a moment, and it is dropped if the player leaves first. A refusal gets no answer.
+      if (status === 0 && !opts.refuseDigging) setTimeout(() => clients.has(client) && setBlock(l.x, l.y, l.z, blocks.parse('air').stateId), 150);
+    });
+    const login = structuredClone(registry.loginPacket);
+    login.entityId = 0;
+    login.worldState.gamemode = 'creative';
+    if (opts.seed !== undefined) login.worldState.hashedSeed = [0, opts.seed];
+    client.write('login', login);
+    const names = opts.cheats === false ? ['help', 'list'] : ['help', 'list', 'fill', 'setblock'];
+    const flags = (type: number) => ({
+      unused: 0, allows_restricted: 0, has_custom_suggestions: 0, has_redirect_node: 0, has_command: 0, command_node_type: type,
+    });
+    client.write('declare_commands', {
+      nodes: [
+        { flags: flags(0), children: names.map((_, i) => i + 1) },
+        ...names.map((name) => ({ flags: flags(1), children: [], extraNodeData: { name } })),
+      ],
+      rootIndex: 0,
+    });
+    const light = chunk.dumpLight();
+    client.write('map_chunk', {
+      x: 0, z: 0, heightmaps: [], chunkData: chunk.dump(), blockEntities: [],
+      skyLightMask: light.skyLightMask, blockLightMask: light.blockLightMask,
+      emptySkyLightMask: light.emptySkyLightMask, emptyBlockLightMask: light.emptyBlockLightMask,
+      skyLight: light.skyLight, blockLight: light.blockLight,
+    });
+    client.write('position', { teleportId: 1, x: 8.5, y: 64, z: 8.5, dx: 0, dy: 0, dz: 0, yaw: 180, pitch: 0, flags: {} });
+    client.write('update_health', { health: 20, food: 20, foodSaturation: 5 });
+  }) as never);
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('listening' as never, resolve as never);
+    server.once('error' as never, reject as never);
+  });
+  const tcp = (server as unknown as { socketServer: { address(): AddressInfo } }).socketServer;
+  return {
+    port: tcp.address().port,
+    joins,
+    commands,
+    change: (x, y, z, block) => setBlock(x, y, z, blocks.parse(block).stateId),
+    blockAt: (x, y, z) => blocks.fromStateId(chunk.getBlockStateId(new Vec3(x, y, z)))!.command,
+    say: (text) => {
+      for (const c of clients) c.write('system_chat', { content: { type: 'compound', value: { text: { type: 'string', value: text } } }, isActionBar: false });
+    },
+    kickAll: (reason) => {
+      for (const c of clients) c.end(reason);
+    },
+    dropAll: () => {
+      for (const c of clients) (c as unknown as { socket: { destroy(): void } }).socket.destroy();
+    },
+    close: () =>
+      new Promise((resolve) => {
+        (server as unknown as { socketServer: { once(e: string, f: () => void): void } }).socketServer.once('close', () => resolve());
+        server.close();
+      }),
+  };
+}
+
+/**
+ * Behaves like Fabric: offers its channels before configuration goes on, and refuses
+ * players who don't confirm the registry list.
+ */
+function requireFabric(server: unknown, registry: Buffer): void {
+  type Raw = { on(e: string, f: (p: never) => void): void; write(n: string, d: unknown): void; end(r: string): void; state: string };
+  (server as { on(e: string, f: (c: Raw) => void): void }).on('connection', (client) => {
+    const write = client.write.bind(client);
+    const held: [string, unknown][] = [];
+    let state: 'waiting' | 'synced' = 'waiting';
+    client.write = (name, data) => {
+      if (client.state !== 'configuration' || state === 'synced') return write(name, data);
+      if (held.length === 0) {
+        write('custom_payload', { channel: 'minecraft:register', data: Buffer.from('fabric:registry/sync/complete') });
+        write('ping', { id: 1 });
+      }
+      held.push([name, data]);
+    };
+    let canSync = false;
+    client.on('custom_payload', (p: { channel: string; data: Buffer | string[] }) => {
+      if (p.channel === 'minecraft:register' && String(p.data).includes('fabric:registry/sync')) {
+        canSync = true;
+        write('custom_payload', { channel: 'fabric:registry/sync', data: registry });
+      }
+      if (p.channel === 'fabric:registry/sync/complete') {
+        state = 'synced';
+        for (const [name, data] of held) write(name, data);
+      }
+    });
+    client.on('pong', () => {
+      if (!canSync) client.end('This server requires Fabric Loader and Fabric API installed on your client!');
+    });
+  });
+}
