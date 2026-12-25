@@ -152,7 +152,6 @@ All optional. Set them with `--env NAME=value` in Claude Code, or in an `"env": 
 | `MC_XQC_BUILDERS` | `30` | Extra characters in xQc mode, up to 50 |
 | `MC_XQC_SERVERS` | none | Servers from `MC_SERVERS` where xQc mode is allowed. LAN always is |
 | `MC_XQC_MAX_BLOCKS` | `10000` | Largest build in xQc mode |
-| `MC_SERVER_COMMAND_MS` | `1200` | Wait between build commands on servers. Use `0` only if the server has no spam limit for the character |
 | `MC_MAX_BLOCKS` | `100000` | Largest build with commands |
 | `MC_MAX_BLOCKS_BY_HAND` | `1000` | Largest build by hand |
 | `MC_SERVER_COMMAND_MS` | `1200` | Pause between build commands on listed servers, to avoid spam kicks. LAN worlds aren't slowed down |
