@@ -34,6 +34,10 @@ A tool call waits up to about 20 seconds. After that the action continues in the
 
 When breaking blocks by hand, a block only counts as removed once the game confirms it.
 
+### xQc mode
+
+Each extra builder is a full player with its own connection. The build is cut into small tiles, 3 blocks high. Every builder keeps taking the lowest, nearest free tile and works from above it. Only one builder works in a column at a time, so nobody gets walled in. Builders don't wait for one block before sending the next, but a block only counts once the game has reported it. Refused blocks are tried again, and builders with nothing to do fly out of the way, because the game doesn't place blocks where a player is.
+
 ## Safety
 
 - No tool runs arbitrary commands. Build commands are made from validated block names and coordinates.
@@ -43,4 +47,5 @@ When breaking blocks by hand, a block only counts as removed once the game confi
 ## What has been tested
 
 - **In a real 26.1.2 LAN world:** joining, status, movement, chat, building both ways, previews, stopping and undo.
-- **By the automated tests, against a simulated game:** all of the above, plus reconnecting and joining listed servers with `/register` or `/login`. Real servers and their plugins vary, so expect some differences.
+- **Not yet tried in a real world:** xQc mode. The automated tests cover it.
+- **By the automated tests, against a simulated game:** the features above, plus reconnecting and joining listed servers with `/register` or `/login`. Real servers and their plugins vary, so expect some differences.

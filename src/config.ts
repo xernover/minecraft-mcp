@@ -14,6 +14,9 @@ const schema = z.object({
   MC_CONNECT_TIMEOUT_SECONDS: z.coerce.number().positive().max(300).default(30),
   MC_MAX_BLOCKS: z.coerce.number().int().min(1).max(500_000).default(100_000),
   MC_MAX_BLOCKS_BY_HAND: z.coerce.number().int().min(1).max(10_000).default(1_000),
+  MC_XQC_BUILDERS: z.coerce.number().int().min(1).max(50).default(30),
+  MC_XQC_SERVERS: z.string().default(''),
+  MC_XQC_MAX_BLOCKS: z.coerce.number().int().min(1).max(50_000).default(10_000),
   MC_SERVER_COMMAND_MS: z.coerce.number().int().min(0).max(10_000).default(1_200),
   MC_CONFIRM_ABOVE: z.coerce.number().int().min(0).default(500),
   MC_STATE_DIR: z.string().optional(),
@@ -39,6 +42,8 @@ export interface Config {
   /** Time between build commands on servers other than LAN. 0 means no waiting. */
   serverCommandMs: number;
   build: { maxBlocks: number; maxBlocksByHand: number; confirmAbove: number };
+  /** xQc mode: how many extra characters, on which servers besides LAN, and for how many blocks. */
+  crew: { size: number; servers: string[]; maxBlocks: number };
   /** Where undo information is kept. */
   stateDir: string;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
@@ -57,10 +62,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const names = [LAN, ...others.map((s) => s.name)];
   const repeated = names.find((n, i) => names.indexOf(n) !== i);
   if (repeated) throw new Error(`Invalid configuration: MC_SERVERS uses the name "${repeated}" twice ("${LAN}" is reserved)`);
+  const crewServers = c.MC_XQC_SERVERS.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const unknown = crewServers.find((n) => !names.includes(n));
+  if (unknown) throw new Error(`Invalid configuration: MC_XQC_SERVERS has "${unknown}", which is not a name in MC_SERVERS`);
   return {
     servers: [{ name: LAN, host: c.MC_HOST, port: c.MC_PORT, password: undefined }, ...others],
     username: c.MC_USERNAME,
     build: { maxBlocks: c.MC_MAX_BLOCKS, maxBlocksByHand: c.MC_MAX_BLOCKS_BY_HAND, confirmAbove: c.MC_CONFIRM_ABOVE },
+    crew: { size: c.MC_XQC_BUILDERS, servers: crewServers, maxBlocks: c.MC_XQC_MAX_BLOCKS },
     stateDir: c.MC_STATE_DIR ?? defaultStateDir(present),
     connectTimeoutMs: c.MC_CONNECT_TIMEOUT_SECONDS * 1000,
     serverCommandMs: c.MC_SERVER_COMMAND_MS,

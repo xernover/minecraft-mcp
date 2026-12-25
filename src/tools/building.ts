@@ -14,9 +14,9 @@ const offset = z.number().int().min(-512).max(512);
 const position = z.object({ x: coord, y: height, z: coord });
 const block = z.string().min(1).max(200).describe('Block name, optionally with properties: stone, oak_stairs[facing=east,half=top]');
 const method = z
-  .enum(['auto', 'commands', 'hand'])
+  .enum(['auto', 'commands', 'hand', 'xqc'])
   .default('auto')
-  .describe('auto uses /fill and /setblock when cheats are on, and otherwise places blocks by hand');
+  .describe('auto uses /fill and /setblock when cheats are on, and otherwise places blocks by hand. xqc ("xQc mode") sends in a crowd of extra ClaudeBuilder characters that build by hand very fast; only use it when the user asks for it');
 const title = z.string().min(1).max(60).optional().describe('Short name for this build, such as "garden wall"');
 
 export function registerBuildingTools(server: McpServer, builder: Builder): void {

@@ -5,16 +5,19 @@ import type { Connection } from '../bot/connection.js';
 import { walkTo } from '../bot/movement.js';
 import { LAN } from '../config.js';
 import { ToolError, errorMessage } from '../errors.js';
-import { cleanGameText, formatPos } from '../text.js';
+import { cleanGameText, formatPos, round } from '../text.js';
 import { BlockCatalog, holdsData, isAir, isFluid, type BlockState } from './blocks.js';
 import { DEFAULT_FILL_LIMIT, SERVER_PACE, runCommands, splitSteps, type Pace } from './commands.js';
+import { buildWithCrew, requireCrewAllowed } from './crew.js';
 import { boxOf, cellsOf, contains, Grid, sizeOf, type Pos } from './geometry.js';
 import { buildByHand } from './hand.js';
 import { inBuildOrder, toSteps, type Plan, type Step } from './plan.js';
 import { fromCorners, saveBoxes, type UndoRecord, type UndoStore } from './undo.js';
 import { WorldView } from './world.js';
 
-export type Method = 'auto' | 'commands' | 'hand';
+export type Method = 'auto' | 'commands' | 'hand' | 'xqc';
+/** How a build is really done. */
+type Way = Exclude<Method, 'auto'>;
 
 export interface BuildLimits {
   maxBlocks: number;
@@ -26,7 +29,7 @@ export interface BuildLimits {
 interface Pending {
   id: string;
   plan: Plan;
-  method: 'commands' | 'hand';
+  method: Way;
   worldId: string;
   dimension: string;
   createdAt: number;
@@ -155,23 +158,24 @@ export class Builder {
     );
   }
 
-  #chooseMethod(bot: Bot, count: number, wanted: Method): 'commands' | 'hand' {
+  #chooseMethod(bot: Bot, count: number, wanted: Method): Way {
     const canCommand = this.conn.canUseBuildCommands;
     if (wanted === 'commands' && !canCommand) {
       throw new ToolError('This character may not use /fill and /setblock here.', 'open the world to LAN with Allow Commands on, or use method "hand".');
     }
-    const method = wanted === 'hand' || !canCommand ? 'hand' : 'commands';
-    if (method === 'hand' && bot.game.gameMode !== 'creative') {
+    const method = wanted === 'xqc' ? 'xqc' : wanted === 'hand' || !canCommand ? 'hand' : 'commands';
+    if (method === 'xqc') requireCrewAllowed(this.conn);
+    if (method !== 'commands' && bot.game.gameMode !== 'creative') {
       throw new ToolError(
         `Building by hand needs creative mode, and the character is in ${bot.game.gameMode}.`,
         `ask the player to run /gamemode creative ${bot.username}, or to allow commands.`,
       );
     }
-    const max = method === 'hand' ? this.limits.maxBlocksByHand : this.limits.maxBlocks;
+    const max = { hand: this.limits.maxBlocksByHand, xqc: this.conn.config.crew.maxBlocks, commands: this.limits.maxBlocks }[method];
     if (count > max) {
       throw new ToolError(
-        `This is ${n(count)} blocks, and the limit ${method === 'hand' ? 'for building by hand' : 'per call'} is ${n(max)}.`,
-        method === 'hand' ? 'split it into smaller parts, or allow commands so that /fill can be used.' : 'split it into smaller parts.',
+        `This is ${n(count)} blocks, and the limit ${{ hand: 'for building by hand', xqc: 'for xQc mode', commands: 'per call' }[method]} is ${n(max)}.`,
+        method !== 'commands' ? 'split it into smaller parts, or allow commands so that /fill can be used.' : 'split it into smaller parts.',
       );
     }
     return method;
@@ -202,7 +206,7 @@ export class Builder {
     return { replaced, data, same, players };
   }
 
-  #describe(bot: Bot, plan: Plan, method: 'commands' | 'hand', survey: Survey): string[] {
+  #describe(bot: Bot, plan: Plan, method: Way, survey: Survey): string[] {
     const size = sizeOf(plan.bounds);
     const { min, max } = plan.bounds;
     const here = bot.entity.position;
@@ -230,11 +234,14 @@ export class Builder {
       survey.players.length > 0 ? `WARNING, standing inside the area: ${survey.players.join(', ')}` : '',
       method === 'commands'
         ? `Method: ${n(splitSteps(plan.steps, DEFAULT_FILL_LIMIT).length)} game commands (/fill and /setblock)`
-        : 'Method: by hand, about 2 to 5 blocks per second',
+        : method === 'xqc'
+          ? `Method: xQc mode, by hand with up to ${this.conn.config.crew.size} extra characters that join, build and leave again (fewer if the world is full)`
+          : 'Method: by hand, about 2 to 5 blocks per second',
     ].filter(Boolean);
   }
 
-  #timeLimit(method: 'commands' | 'hand', steps: readonly Step[], count: number): number {
+  #timeLimit(method: Way, steps: readonly Step[], count: number): number {
+    if (method === 'xqc') return 180_000 + count * 500;
     if (method === 'hand') return 60_000 + count * 2_000;
     return 60_000 + splitSteps(steps, DEFAULT_FILL_LIMIT).length * ((this.#pace()?.everyMs ?? 0) + 250);
   }
@@ -244,19 +251,19 @@ export class Builder {
     return this.conn.server.name === LAN || everyMs === 0 ? undefined : { ...SERVER_PACE, everyMs };
   }
 
-  #build(plan: Plan, method: 'commands' | 'hand', wait: WaitOptions): Promise<string> {
+  #build(plan: Plan, method: Way, wait: WaitOptions): Promise<string> {
     const { bot, view, blocks } = this.open();
     return this.actions.start(
       {
         title: `building ${plan.title}`,
         timeoutMs: this.#timeLimit(method, plan.steps, plan.count),
         run: async (ctx) => {
-          await this.#stepOutOf(bot, plan, ctx);
+          if (method !== 'xqc') await this.#stepOutOf(bot, plan, ctx); // That crew flies off by itself.
           view.requireUsable(plan.bounds); // Walking may have unloaded a part.
           const lost = await this.#remember(bot, view, blocks, plan);
           const { problems, failed } = await this.#place(bot, view, blocks, plan.steps, method, ctx);
           return [
-            `Built ${plan.title}: ${failed > 0 ? `${n(plan.count - failed)} of ` : ''}${n(plan.count)} block${plan.count === 1 ? '' : 's'} from ${formatPos(plan.bounds.min)} to ${formatPos(plan.bounds.max)}, ${method === 'hand' ? 'by hand' : 'with commands'}.`,
+            `Built ${plan.title}: ${failed > 0 ? `${n(plan.count - failed)} of ` : ''}${n(plan.count)} block${plan.count === 1 ? '' : 's'} from ${formatPos(plan.bounds.min)} to ${formatPos(plan.bounds.max)}, ${{ hand: 'by hand', xqc: 'in xQc mode', commands: 'with commands' }[method]}.`,
             ...problems,
             `undo_last_build can revert it${lost.length > 0 ? `, except for ${lost.join('; ')}` : ''}.`,
           ].join('\n');
@@ -301,28 +308,35 @@ export class Builder {
     return lost;
   }
 
-  async #place(bot: Bot, view: WorldView, blocks: BlockCatalog, steps: readonly Step[], method: 'commands' | 'hand', ctx: ActionContext): Promise<{ problems: string[]; failed: number }> {
+  async #place(bot: Bot, view: WorldView, blocks: BlockCatalog, steps: readonly Step[], method: Way, ctx: ActionContext): Promise<{ problems: string[]; failed: number }> {
     const ordered = inBuildOrder(steps, blocks);
     const problems: string[] = [];
     let failures = 0;
     if (method === 'commands') {
       await runCommands(bot, view, ordered, ctx, this.#pace());
     } else {
-      const { failed } = await buildByHand(bot, view, blocks, ordered, ctx);
+      const crew = method === 'xqc' ? await buildWithCrew(this.conn, ordered, ctx) : undefined;
+      const { failed } = crew ?? (await buildByHand(bot, view, blocks, ordered, ctx));
+      if (crew) {
+        problems.push(
+          `${crew.builders} builder${crew.builders === 1 ? '' : 's'} did it in ${round(crew.seconds)} s, ${n(Math.round(crew.changed / crew.seconds))} blocks per second.` +
+            (crew.shortage ? ` No more could join: ${crew.shortage}.` : ''),
+        );
+      }
       failures = failed.length;
       const why = [...new Set(failed.map((f) => f.why))].slice(0, 3).join('; ');
       if (failed.length > 0) problems.push(`${n(failed.length)} blocks could not be changed by hand (${why}): ${firstFew(failed.map((f) => f.at))}.`);
     }
     // Block updates arrive a moment after the commands are confirmed.
     let check = this.#compare(view, blocks, steps);
-    for (let i = 0; i < 20 && check.wrong.length > 0 && method === 'commands'; i++) {
+    for (let i = 0; i < 20 && check.wrong.length > failures && method !== 'hand'; i++) {
       await sleep(100, undefined, { signal: ctx.signal });
       check = this.#compare(view, blocks, steps);
     }
-    if (check.wrong.length > 0 && problems.length === 0) {
+    if (check.wrong.length > 0 && failures === 0) {
       problems.push(`${n(check.wrong.length)} blocks are not as planned, for example ${firstFew(check.wrong)}. Falling, flowing or unsupported blocks can cause this.`);
     }
-    if (check.turned > 0 && method === 'hand') {
+    if (check.turned > 0 && method !== 'commands') {
       problems.push(`${n(check.turned)} blocks have a different direction or shape than asked, which can't be controlled by hand.`);
     }
     return { problems, failed: failures };

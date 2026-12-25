@@ -9,18 +9,18 @@ import { log } from '../log.js';
 import { formatPos } from '../text.js';
 import { isAir, isFluid, type BlockCatalog, type BlockState } from './blocks.js';
 import { cellsOf, volumeOf, type Pos } from './geometry.js';
+import { Flyer } from './fly.js';
 import type { Step } from './plan.js';
 import type { WorldView } from './world.js';
 
 const require = createRequire(import.meta.url);
 const REACH = 4.2;
-const EYE = 1.62;
 const FLY_STEP = 0.5;
 /** How long the game may take to confirm a broken block. */
 const CONFIRM_MS = 4_000;
 const NOT_REMOVED = 'the game did not remove it';
 
-const FACES = [new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, 1, 0)];
+export const FACES = [new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, 1, 0)];
 
 /** The item that places a block, when its name differs. */
 export function itemFor(block: string): string {
@@ -101,6 +101,7 @@ class Hand {
   readonly #Item: new (type: number, count: number) => unknown;
   /** Blocks the character has broken, with what was there, until the game confirms it. */
   readonly #breaking = new Map<Vec3, number>();
+  readonly #flyer: Flyer;
   constructor(
     readonly bot: Bot,
     readonly view: WorldView,
@@ -108,6 +109,7 @@ class Hand {
     readonly ctx: ActionContext,
   ) {
     this.#Item = require('prismarine-item')(bot.registry);
+    this.#flyer = new Flyer(bot, view, blocks, ctx.signal, { reach: REACH, step: FLY_STEP });
   }
 
   /** Returns false if the block can't be placed yet because it has no neighbour. */
@@ -119,14 +121,14 @@ class Hand {
     if (isFluid(now) && isAir(block.name)) throw new Error(`${now} can't be removed by hand`);
 
     if (!isAir(now) && !isFluid(now)) {
-      await this.#reach(at);
+      await this.#flyer.reach(at);
       await this.#break(at);
       if (isAir(block.name)) return true;
       if ((await this.unconfirmed()).length > 0) throw new Error(NOT_REMOVED);
     }
     const against = this.#support(at, block.name);
     if (!against) return false;
-    await this.#reach(at);
+    await this.#flyer.reach(at);
     await this.#hold(item!.id, item!.name);
     // Sneaking places against chests and doors instead of opening them.
     this.bot.setControlState('sneak', true);
@@ -177,78 +179,5 @@ class Hand {
     if (this.bot.quickBarSlot !== 0) this.bot.setQuickBarSlot(0);
     if (this.bot.inventory.slots[36]?.name === name) return;
     await this.bot.creative.setInventorySlot(36, new this.#Item(id, 1) as never);
-  }
-
-  /** Flies to a free spot from which the block can be reached. */
-  async #reach(at: Vec3): Promise<void> {
-    const here = this.bot.entity.position;
-    if (this.#canReach(here, at)) return;
-    const spots: Vec3[] = [];
-    for (let dy = -4; dy <= 3; dy++) {
-      for (let dx = -3; dx <= 3; dx++) {
-        for (let dz = -3; dz <= 3; dz++) {
-          const spot = at.offset(dx + 0.5, dy, dz + 0.5);
-          if (this.#canReach(spot, at) && this.#free(spot)) spots.push(spot);
-        }
-      }
-    }
-    spots.sort((a, b) => a.distanceTo(here) - b.distanceTo(here));
-    for (const spot of spots.slice(0, 60)) {
-      const route = this.#route(here, spot);
-      if (!route) continue;
-      for (const leg of route) await this.#fly(leg);
-      return;
-    }
-    throw new Error('no free spot to reach it from');
-  }
-
-  #canReach(feet: Vec3, at: Vec3): boolean {
-    const centre = at.offset(0.5, 0.5, 0.5);
-    if (feet.offset(0, EYE, 0).distanceTo(centre) > REACH) return false;
-    const insideColumn = Math.abs(feet.x - centre.x) < 0.8 && Math.abs(feet.z - centre.z) < 0.8;
-    return !(insideColumn && at.y + 1 > feet.y && at.y < feet.y + 1.8);
-  }
-
-  /** Whether the character's body fits with its feet here. */
-  #free(feet: Vec3): boolean {
-    for (const dx of [-0.3, 0.3]) {
-      for (const dz of [-0.3, 0.3]) {
-        for (const dy of [0.01, 0.9, 1.79]) if (this.#solid(feet.offset(dx, dy, dz).floored())) return false;
-      }
-    }
-    return true;
-  }
-
-  #clear(a: Vec3, b: Vec3): boolean {
-    const n = Math.ceil(a.distanceTo(b) / 0.25);
-    for (let i = 1; i <= n; i++) if (!this.#free(a.plus(b.minus(a).scaled(i / n)))) return false;
-    return true;
-  }
-
-  /** A straight line, or up, across and down. */
-  #route(from: Vec3, to: Vec3): Vec3[] | undefined {
-    if (this.#clear(from, to)) return [to];
-    const top = Math.ceil(Math.max(from.y, to.y));
-    for (let y = top; y <= top + 40; y += 2) {
-      const up = new Vec3(from.x, y, from.z);
-      const over = new Vec3(to.x, y, to.z);
-      if (!this.#clear(from, up)) return undefined;
-      if (this.#clear(up, over) && this.#clear(over, to)) return [up, over, to];
-    }
-    return undefined;
-  }
-
-  async #fly(to: Vec3): Promise<void> {
-    const { entity } = this.bot;
-    for (;;) {
-      this.ctx.signal.throwIfAborted();
-      entity.velocity.set(0, 0, 0);
-      const rest = to.minus(entity.position);
-      if (rest.norm() <= FLY_STEP) break;
-      entity.position.add(rest.scaled(FLY_STEP / rest.norm()));
-      await sleep(50);
-    }
-    entity.position.update(to);
-    await sleep(60);
   }
 }

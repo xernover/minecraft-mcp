@@ -14,6 +14,9 @@ type MockClient = { write(name: string, data: unknown): void; end(reason: string
 export interface MockGame {
   port: number;
   joins: string[];
+  /** Placements the game refused. */
+  refused: string[];
+  online(): number;
   /** Commands players sent, without the slash. */
   commands: string[];
   /** Changes a block the way another player would. */
@@ -26,18 +29,30 @@ export interface MockGame {
   close(): Promise<void>;
 }
 
-export async function startMockGame(opts: { cheats?: boolean; port?: number; version?: string; fabricRegistry?: Buffer; fillLimit?: number; feedback?: boolean; seed?: number; refuseDigging?: boolean } = {}): Promise<MockGame> {
+export async function startMockGame(opts: { cheats?: boolean; port?: number; version?: string; fabricRegistry?: Buffer; fillLimit?: number; feedback?: boolean; seed?: number; refuseDigging?: boolean; maxPlayers?: number; chunks?: number; gameMode?: (name: string) => string } = {}): Promise<MockGame> {
   const version = opts.version ?? VERSION;
   const registry = require('prismarine-registry')(version);
   const Chunk = require('prismarine-chunk')(registry);
-  const chunk = new Chunk({ minY: -64, worldHeight: 384 });
-  for (let x = 0; x < 16; x++) {
-    for (let z = 0; z < 16; z++) {
-      chunk.setBlockStateId(new Vec3(x, 63, z), registry.blocksByName.grass_block.defaultState);
-      chunk.setBlockStateId(new Vec3(x, 62, z), registry.blocksByName.dirt.defaultState);
+  const side = opts.chunks ?? 1;
+  const chunks = Array.from({ length: side * side }, () => new Chunk({ minY: -64, worldHeight: 384 }));
+  const inChunk = (p: Vec3) => ({ chunk: p.x < 0 || p.z < 0 || p.x >= side * 16 || p.z >= side * 16 ? undefined : chunks[(p.z >> 4) * side + (p.x >> 4)], at: new Vec3(p.x & 15, p.y, p.z & 15) });
+  const world = {
+    getBlockStateId: (p: Vec3): number => {
+      const c = inChunk(p);
+      return c.chunk?.getBlockStateId(c.at) ?? 0;
+    },
+    setBlockStateId: (p: Vec3, state: number) => {
+      const c = inChunk(p);
+      c.chunk?.setBlockStateId(c.at, state);
+    },
+  };
+  for (let x = 0; x < side * 16; x++) {
+    for (let z = 0; z < side * 16; z++) {
+      world.setBlockStateId(new Vec3(x, 63, z), registry.blocksByName.grass_block.defaultState);
+      world.setBlockStateId(new Vec3(x, 62, z), registry.blocksByName.dirt.defaultState);
     }
   }
-  chunk.setBlockStateId(new Vec3(10, 64, 8), registry.blocksByName.gold_block.defaultState);
+  world.setBlockStateId(new Vec3(10, 64, 8), registry.blocksByName.gold_block.defaultState);
 
   const server = mc.createServer({ 'online-mode': false, version, port: opts.port ?? 0, host: '127.0.0.1',
     // The library would announce "26.1"; the real game announces its exact version.
@@ -49,11 +64,13 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
   if (opts.fabricRegistry) requireFabric(server, opts.fabricRegistry);
   const clients = new Set<MockClient>();
   const joins: string[] = [];
+  const refused: string[] = [];
+  const bodies = new Map<MockClient, Vec3>();
   const commands: string[] = [];
 
   const blocks = new BlockCatalog({ registry });
   const setBlock = (x: number, y: number, z: number, state: number) => {
-    chunk.setBlockStateId(new Vec3(x, y, z), state);
+    world.setBlockStateId(new Vec3(x, y, z), state);
     for (const c of clients) c.write('block_change', { location: { x, y, z }, type: state });
   };
   const reply = (client: MockClient, translate: string, args: (string | number)[] = []) => {
@@ -76,7 +93,7 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
     const { stateId } = blocks.parse(args.slice(corners).join(' '));
     let changed = 0;
     for (const p of cellsOf(box)) {
-      if (chunk.getBlockStateId(new Vec3(p.x, p.y, p.z)) === stateId) continue;
+      if (world.getBlockStateId(new Vec3(p.x, p.y, p.z)) === stateId) continue;
       setBlock(p.x, p.y, p.z, stateId);
       changed++;
     }
@@ -84,6 +101,7 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
   };
 
   server.on('playerJoin' as never, ((client: MockClient & { on(e: string, f: () => void): void }) => {
+    if (clients.size >= (opts.maxPlayers ?? 100)) return client.end('multiplayer.disconnect.server_full');
     joins.push(client.username);
     clients.add(client);
     client.on('end', () => clients.delete(client));
@@ -95,9 +113,34 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
       // Like the real game, this takes a moment, and it is dropped if the player leaves first. A refusal gets no answer.
       if (status === 0 && !opts.refuseDigging) setTimeout(() => clients.has(client) && setBlock(l.x, l.y, l.z, blocks.parse('air').stateId), 150);
     });
+    // Placing by hand: tracks the hotbar and position, and refuses what the real game would.
+    const on = client.on as unknown as (e: string, f: (p: any) => void) => void;
+    const hotbar: (string | undefined)[] = [];
+    let held = 0;
+    on.call(client, 'set_creative_slot', (p) => {
+      hotbar[p.slot - 36] = registry.items[p.item.itemId]?.name;
+    });
+    on.call(client, 'held_item_slot', (p) => {
+      held = p.slotId;
+    });
+    for (const name of ['position', 'position_look']) on.call(client, name, (p) => bodies.set(client, new Vec3(p.x, p.y, p.z)));
+    client.on('end', () => bodies.delete(client));
+    on.call(client, 'block_place', ({ location: l, direction }) => {
+      setTimeout(() => {
+        const [dx, dy, dz] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]][direction] as [number, number, number];
+        const at = new Vec3(l.x + dx, l.y + dy, l.z + dz);
+        const item = hotbar[held];
+        const feet = bodies.get(client) ?? new Vec3(8.5, 64, 8.5);
+        const near = feet.offset(0, 1.62, 0).distanceTo(at.offset(0.5, 0.5, 0.5)) <= 6;
+        const blocked = [...bodies.values()].some((b) => Math.abs(b.x - at.x - 0.5) < 0.8 && Math.abs(b.z - at.z - 0.5) < 0.8 && b.y < at.y + 1 && b.y + 1.8 > at.y);
+        const empty = (p: Vec3) => world.getBlockStateId(p) === 0;
+        if (!clients.has(client) || !item || !near || blocked || !empty(at) || empty(new Vec3(l.x, l.y, l.z))) return refused.push(at.toString());
+        setBlock(at.x, at.y, at.z, blocks.parse(item).stateId);
+      }, 50);
+    });
     const login = structuredClone(registry.loginPacket);
     login.entityId = 0;
-    login.worldState.gamemode = 'creative';
+    login.worldState.gamemode = opts.gameMode?.(client.username) ?? 'creative';
     if (opts.seed !== undefined) login.worldState.hashedSeed = [0, opts.seed];
     client.write('login', login);
     const names = opts.cheats === false ? ['help', 'list'] : ['help', 'list', 'fill', 'setblock'];
@@ -111,14 +154,18 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
       ],
       rootIndex: 0,
     });
+    for (const [i, chunk] of chunks.entries()) {
     const light = chunk.dumpLight();
     client.write('map_chunk', {
-      x: 0, z: 0, heightmaps: [], chunkData: chunk.dump(), blockEntities: [],
+      x: i % side, z: Math.floor(i / side), heightmaps: [], chunkData: chunk.dump(), blockEntities: [],
       skyLightMask: light.skyLightMask, blockLightMask: light.blockLightMask,
       emptySkyLightMask: light.emptySkyLightMask, emptyBlockLightMask: light.emptyBlockLightMask,
       skyLight: light.skyLight, blockLight: light.blockLight,
     });
-    client.write('position', { teleportId: 1, x: 8.5, y: 64, z: 8.5, dx: 0, dy: 0, dz: 0, yaw: 180, pitch: 0, flags: {} });
+    }
+    let y = 64; // On top of whatever stands at the spawn point.
+    while (world.getBlockStateId(new Vec3(8, y, 8)) !== 0 || world.getBlockStateId(new Vec3(8, y + 1, 8)) !== 0) y++;
+    client.write('position', { teleportId: 1, x: 8.5, y, z: 8.5, dx: 0, dy: 0, dz: 0, yaw: 180, pitch: 0, flags: {} });
     client.write('update_health', { health: 20, food: 20, foodSaturation: 5 });
   }) as never);
 
@@ -130,9 +177,11 @@ export async function startMockGame(opts: { cheats?: boolean; port?: number; ver
   return {
     port: tcp.address().port,
     joins,
+    refused,
+    online: () => clients.size,
     commands,
     change: (x, y, z, block) => setBlock(x, y, z, blocks.parse(block).stateId),
-    blockAt: (x, y, z) => blocks.fromStateId(chunk.getBlockStateId(new Vec3(x, y, z)))!.command,
+    blockAt: (x, y, z) => blocks.fromStateId(world.getBlockStateId(new Vec3(x, y, z)))!.command,
     say: (text) => {
       for (const c of clients) c.write('system_chat', { content: { type: 'compound', value: { text: { type: 'string', value: text } } }, isActionBar: false });
     },

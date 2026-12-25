@@ -23,6 +23,8 @@ const NO_RETRY = /duplicate_login|name_taken|not_whitelisted|banned|disconnect\.
 interface Deps {
   discover?: (timeoutMs: number, signal?: AbortSignal) => Promise<LanWorld[]>;
   backoffMs?: number[];
+  /** How many chunks to load around the character. The library's default is 12. */
+  viewDistance?: number;
   /** Called for every new session, before the character spawns. */
   onBot?: (bot: Bot) => void;
   /** Called when a session ends for any reason. */
@@ -52,6 +54,7 @@ export class Connection {
   #closed = false;
   readonly #discover: NonNullable<Deps['discover']>;
   readonly #backoffMs: number[];
+  readonly #viewDistance: number | undefined;
   readonly #onBot: (bot: Bot) => void;
   readonly #onEnd: (reason: string) => void;
 
@@ -61,6 +64,7 @@ export class Connection {
   ) {
     this.#discover = deps.discover ?? discoverLocalLanWorlds;
     this.#backoffMs = deps.backoffMs ?? DEFAULT_BACKOFF_MS;
+    this.#viewDistance = deps.viewDistance;
     this.#onBot = deps.onBot ?? (() => {});
     this.#onEnd = deps.onEnd ?? (() => {});
     this.server = config.servers[0]!;
@@ -160,6 +164,7 @@ export class Connection {
     const port = await this.#findPort(signal);
     const version = await this.#probe(port);
     signal?.throwIfAborted();
+    if (this.#closed) throw new Error('Connection attempt cancelled');
     log.info(`Joining ${this.server.name} at ${this.server.host}:${port} (Minecraft ${version}) as ${this.config.username}`);
     const bot = await this.#spawn(port, version, signal);
     if (this.#closed || signal?.aborted) {
@@ -229,6 +234,7 @@ export class Connection {
         version,
         logErrors: false, // It logs to stdout, which belongs to the MCP protocol.
         hideErrors: true,
+        ...(this.#viewDistance !== undefined && { viewDistance: this.#viewDistance }),
       });
       this.#bot = bot;
       this.mods = undefined;

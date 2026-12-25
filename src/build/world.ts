@@ -23,6 +23,10 @@ export class WorldView {
     return this.#world.getBlockStateId(this.#cursor);
   }
 
+  isLoaded(p: Pos): boolean {
+    return Boolean(this.#world.getColumn(Math.floor(p.x) >> 4, Math.floor(p.z) >> 4));
+  }
+
   /** Unloaded areas read as air, so every use of a region must pass this check first. */
   requireUsable(box: Box): void {
     const { minY, maxY } = worldHeight(this.bot);

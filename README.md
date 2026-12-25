@@ -15,7 +15,7 @@ You play as yourself. Claude joins as a second player, and you talk to it in Cla
 ### 1. Build the server (once)
 
 ```sh
-git clone https://github.com/Galambkommando/minecraft-mcp.git
+git clone https://github.com/xernover/minecraft-mcp.git
 cd minecraft-mcp
 npm install
 npm run build
@@ -112,6 +112,15 @@ Then say "join the smp server".
 - **Limits.** 100,000 blocks per build with commands and 1,000 by hand. The area must be loaded, so the character has to be within roughly 100 blocks.
 - **Large fills** are split automatically to stay under the game's limit per command.
 
+### xQc mode
+
+Say "build it in xQc mode" and up to 30 extra characters, `ClaudeBuilder01` to `ClaudeBuilder30`, join, build by hand all at once as fast as they can, and leave again. Undo works as usual, also in xQc mode.
+
+- **A LAN world holds 8 players.** That is a fixed limit of the game, so next to you and Claude there is room for 6 more builders. All 30 only fit on a real server with enough free slots.
+- **Other servers need your permission first.** Set `MC_XQC_SERVERS` to the names from `MC_SERVERS` where this is allowed, and only do it where the owner agrees to a crowd of bots.
+- New players must join in creative mode. On other servers they join one at a time, and some servers make each one wait a few seconds.
+- The limit is 10,000 blocks per build, and your computer has to run all the builders.
+
 ### What undo can't restore
 
 - Contents of chests, furnaces and other containers
@@ -140,6 +149,9 @@ All optional. Set them with `--env NAME=value` in Claude Code, or in an `"env": 
 | `MC_SERVERS` | none | Other servers: `name=address` or `name=address:port`, separated by commas |
 | `MC_PASSWORD_<NAME>` | none | Password for that server's `/login` |
 | `MC_CONFIRM_ABOVE` | `500` | Preview builds larger than this |
+| `MC_XQC_BUILDERS` | `30` | Extra characters in xQc mode, up to 50 |
+| `MC_XQC_SERVERS` | none | Servers from `MC_SERVERS` where xQc mode is allowed. LAN always is |
+| `MC_XQC_MAX_BLOCKS` | `10000` | Largest build in xQc mode |
 | `MC_SERVER_COMMAND_MS` | `1200` | Wait between build commands on servers. Use `0` only if the server has no spam limit for the character |
 | `MC_MAX_BLOCKS` | `100000` | Largest build with commands |
 | `MC_MAX_BLOCKS_BY_HAND` | `1000` | Largest build by hand |
